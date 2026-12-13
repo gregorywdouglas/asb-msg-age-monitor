@@ -91,7 +91,8 @@ public sealed class ThresholdProvider : IThresholdProvider
 
     public IReadOnlyList<string> DrainRejections()
     {
-        var drained = new List<string>();
+        // Most bad values are rejected while binding and never reach Accept below.
+        var drained = new List<string>(_health.DrainRejections());
         while (_rejections.TryDequeue(out var rejection))
         {
             drained.Add(rejection);

@@ -1,5 +1,15 @@
 namespace EIE.ServiceBus.AgeMonitor.Configuration;
 
+/// <summary>Settings that are only valid in combination, and so are rejected together.</summary>
+public enum SettingGroup
+{
+    Tick,
+    Lease,
+    Scan
+}
+
+public sealed record InvariantViolation(SettingGroup Group, string Keys, string Reason);
+
 /// <summary>
 /// Spec FR-033 and §7.2. Out-of-range values are <em>rejected</em>, not silently
 /// coerced: a fat-fingered threshold must fail loudly and keep last-known-good,
@@ -90,32 +100,40 @@ public static class ConfigurationClamps
     /// (deadline must fit inside the tick interval) and CFG-171 (renew must leave
     /// room for at least two attempts before expiry).
     /// </summary>
-    public static IReadOnlyList<string> ValidateInvariants(MonitorOptions options, int tickIntervalSeconds = 60)
+    public static IReadOnlyList<InvariantViolation> ValidateInvariants(MonitorOptions options, int tickIntervalSeconds = 60)
     {
-        var problems = new List<string>();
+        var problems = new List<InvariantViolation>();
 
         if (options.TickDeadlineSeconds >= tickIntervalSeconds)
         {
-            problems.Add(
-                $"tick:deadlineSeconds={options.TickDeadlineSeconds} must be less than the tick interval {tickIntervalSeconds}");
+            problems.Add(new(
+                SettingGroup.Tick,
+                "tick:deadlineSeconds",
+                $"{options.TickDeadlineSeconds} must be less than the tick interval {tickIntervalSeconds}"));
         }
 
         if (options.PerEntityTimeoutSeconds > options.TickDeadlineSeconds)
         {
-            problems.Add(
-                $"tick:perEntityTimeoutSeconds={options.PerEntityTimeoutSeconds} exceeds tick:deadlineSeconds={options.TickDeadlineSeconds}");
+            problems.Add(new(
+                SettingGroup.Tick,
+                "tick:perEntityTimeoutSeconds and tick:deadlineSeconds",
+                $"timeout {options.PerEntityTimeoutSeconds} exceeds deadline {options.TickDeadlineSeconds}"));
         }
 
         if (options.LeaseRenewSeconds * 2 > options.LeaseDurationSeconds)
         {
-            problems.Add(
-                $"lease:renewSeconds={options.LeaseRenewSeconds} must be at most half of lease:durationSeconds={options.LeaseDurationSeconds}");
+            problems.Add(new(
+                SettingGroup.Lease,
+                "lease:renewSeconds and lease:durationSeconds",
+                $"renew {options.LeaseRenewSeconds} must be at most half of duration {options.LeaseDurationSeconds}"));
         }
 
         if (options.PeekBatchSize > options.MaxPeekScanDepth)
         {
-            problems.Add(
-                $"scan:peekBatchSize={options.PeekBatchSize} exceeds scan:maxPeekScanDepth={options.MaxPeekScanDepth}");
+            problems.Add(new(
+                SettingGroup.Scan,
+                "scan:peekBatchSize and scan:maxPeekScanDepth",
+                $"batch {options.PeekBatchSize} exceeds depth {options.MaxPeekScanDepth}"));
         }
 
         return problems;
