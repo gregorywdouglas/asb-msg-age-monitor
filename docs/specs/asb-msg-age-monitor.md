@@ -640,7 +640,7 @@ public sealed record TickResult(
 
 ### 7.2 Runtime configuration (Azure App Configuration, no redeploy)
 
-Prefix: `asbmon:`. All values validated per [FR-033](#44-thresholds-and-configuration); invalid values are rejected with `ConfigRejected` and last-known-good retained.
+Prefix: `asbmon:`. All values validated per [FR-033](#44-thresholds-and-configuration); invalid values are rejected with `ConfigRejected` and last-known-good retained. Values that are each in range but conflict are rejected together: `tick:perEntityTimeoutSeconds` above `tick:deadlineSeconds`, `lease:renewSeconds` above half of `lease:durationSeconds`, or `scan:peekBatchSize` above `scan:maxPeekScanDepth`.
 
 | Key | Type | Default | Clamp | Notes |
 |---|---|---|---|---|

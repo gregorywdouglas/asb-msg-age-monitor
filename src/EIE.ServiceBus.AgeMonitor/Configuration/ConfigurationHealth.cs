@@ -18,6 +18,18 @@ public interface IConfigurationHealth
     void ReportFailure(string reason);
 
     string? LastFailureReason { get; }
+
+    /// <summary>
+    /// Spec FR-033: every value the latest configuration pass rejected, empty when there
+    /// were none. Replaces the previous pass's list.
+    /// </summary>
+    void ReportRejections(IReadOnlyCollection<string> rejections);
+
+    /// <summary>
+    /// Rejections still present in configuration that have not been drained before. Each
+    /// is returned once, and again only if it is corrected and then reintroduced.
+    /// </summary>
+    IReadOnlyList<string> DrainRejections();
 }
 
 public sealed class ConfigurationHealth : IConfigurationHealth
@@ -29,6 +41,8 @@ public sealed class ConfigurationHealth : IConfigurationHealth
     private bool _hasEverLoaded;
     private DateTimeOffset? _lastSuccess;
     private string? _lastFailureReason;
+    private HashSet<string> _rejections = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _drainedRejections = new(StringComparer.Ordinal);
 
     public ConfigurationHealth(TimeProvider clock) => _clock = clock;
 
@@ -69,6 +83,23 @@ public sealed class ConfigurationHealth : IConfigurationHealth
         {
             _isAvailable = false;
             _lastFailureReason = reason;
+        }
+    }
+
+    public void ReportRejections(IReadOnlyCollection<string> rejections)
+    {
+        lock (_gate)
+        {
+            _rejections = new HashSet<string>(rejections, StringComparer.Ordinal);
+            _drainedRejections.IntersectWith(_rejections);
+        }
+    }
+
+    public IReadOnlyList<string> DrainRejections()
+    {
+        lock (_gate)
+        {
+            return _rejections.Where(_drainedRejections.Add).ToList();
         }
     }
 }

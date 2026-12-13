@@ -313,6 +313,17 @@ internal sealed class FakeConfigurationHealth : IConfigurationHealth
         IsAvailable = false;
         LastFailureReason = reason;
     }
+
+    private List<string> _rejections = [];
+
+    public void ReportRejections(IReadOnlyCollection<string> rejections) => _rejections = [.. rejections];
+
+    public IReadOnlyList<string> DrainRejections()
+    {
+        var drained = _rejections;
+        _rejections = [];
+        return drained;
+    }
 }
 
 internal static class Build

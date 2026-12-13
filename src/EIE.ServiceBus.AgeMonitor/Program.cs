@@ -62,9 +62,7 @@ var host = new HostBuilder()
         services.AddSingleton(credential);
 
         // --- Runtime configuration (spec §7.2) -------------------------------------
-        services.AddSingleton<IConfigurationHealth, ConfigurationHealth>();
-        services.AddSingleton<IConfigureOptions<MonitorOptions>, MonitorOptionsConfigurator>();
-        services.AddOptions<MonitorOptions>();
+        services.AddMonitorOptions();
 
         if (!string.IsNullOrWhiteSpace(settings.AppConfigEndpoint))
         {

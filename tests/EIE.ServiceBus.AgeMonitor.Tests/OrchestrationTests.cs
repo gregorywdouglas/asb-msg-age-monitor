@@ -28,6 +28,7 @@ public sealed class OrchestrationTests
     private readonly FakeRuntimeReader _runtime = new();
     private readonly FakeLease _lease = new();
     private readonly FakeEmitter _emitter = new();
+    private readonly FakeConfigurationHealth _configHealth = new();
 
     private MonitorTickOrchestrator Sut()
     {
@@ -41,7 +42,7 @@ public sealed class OrchestrationTests
             NullLogger<EntityDiscoveryService>.Instance, new Random(1));
 
         var thresholds = new ThresholdProvider(
-            monitor, new FakeConfigurationHealth(), NullLogger<ThresholdProvider>.Instance);
+            monitor, _configHealth, NullLogger<ThresholdProvider>.Instance);
 
         return new MonitorTickOrchestrator(
             discovery,
@@ -56,9 +57,25 @@ public sealed class OrchestrationTests
             Build.Factory(state, _options, _clock, settings),
             monitor,
             settings,
-            new FakeConfigurationHealth(),
+            _configHealth,
             _clock,
             NullLogger<MonitorTickOrchestrator>.Instance);
+    }
+
+    [Fact(DisplayName = "TST-033g a value rejected while binding is emitted as one Sev2 ConfigRejected event")]
+    public async Task Tst033g_BindingRejectionIsEmitted()
+    {
+        const string rejection = "threshold:entity:q-a rejected: sev2=5 outside [30,86400]";
+        GivenEntities("q-a");
+        _configHealth.ReportRejections([rejection]);
+        var sut = Sut();
+
+        await sut.ExecuteTickAsync(Build.T0, default);
+        await sut.ExecuteTickAsync(Build.T0.AddMinutes(1), default);
+
+        var emitted = Assert.Single(_emitter.Events, e => e.EventType == MonitorEventType.ConfigRejected);
+        Assert.Equal("Sev2", emitted.Severity);
+        Assert.Equal(rejection, emitted.Detail);
     }
 
     private void GivenEntities(params string[] paths)

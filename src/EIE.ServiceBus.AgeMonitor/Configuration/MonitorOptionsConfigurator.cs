@@ -14,6 +14,12 @@ namespace EIE.ServiceBus.AgeMonitor.Configuration;
 /// silently coerced — a fat-fingered threshold must fail loudly, because no redeploy
 /// gate stands between the edit and production.
 /// </para>
+/// <para>
+/// Every reload configures a new <see cref="MonitorOptions"/> that starts from the
+/// compiled defaults, so this class remembers what it last accepted for each key. A key
+/// that is present but invalid keeps that value; a key that was removed reverts to the
+/// default.
+/// </para>
 /// </summary>
 public sealed class MonitorOptionsConfigurator : IConfigureOptions<MonitorOptions>
 {
@@ -22,6 +28,14 @@ public sealed class MonitorOptionsConfigurator : IConfigureOptions<MonitorOption
     private readonly IConfiguration _configuration;
     private readonly IConfigurationHealth _health;
     private readonly ILogger<MonitorOptionsConfigurator> _log;
+    private readonly Lock _gate = new();
+
+    private Accepted _previous = new();
+    private Accepted _current = new();
+    private readonly List<string> _rejections = [];
+
+    // What the previous pass put in force; compiled defaults before the first one.
+    private MonitorOptions _inForce = new();
 
     public MonitorOptionsConfigurator(
         IConfiguration configuration,
@@ -34,6 +48,19 @@ public sealed class MonitorOptionsConfigurator : IConfigureOptions<MonitorOption
     }
 
     public void Configure(MonitorOptions options)
+    {
+        lock (_gate)
+        {
+            _previous = _current;
+            _current = new Accepted();
+            _rejections.Clear();
+            ConfigureCore(options);
+            _inForce = options;
+            _health.ReportRejections(_rejections);
+        }
+    }
+
+    private void ConfigureCore(MonitorOptions options)
     {
         var sawAnyKey = false;
 
@@ -70,19 +97,22 @@ public sealed class MonitorOptionsConfigurator : IConfigureOptions<MonitorOption
 
         BindUnclamped("clock:implausibleAgeSeconds", v => options.ImplausibleAgeSeconds = v, ref sawAnyKey);
 
-        if (bool.TryParse(_configuration[$"{Prefix}emit:rawMessageIdentifiers"], out var raw))
+        var rawIdentifiers = _configuration[$"{Prefix}emit:rawMessageIdentifiers"];
+        if (bool.TryParse(rawIdentifiers, out var emitRaw))
         {
-            options.EmitRawMessageIdentifiers = raw;
+            options.EmitRawMessageIdentifiers = emitRaw;
             sawAnyKey = true;
+        }
+        else if (!string.IsNullOrWhiteSpace(rawIdentifiers))
+        {
+            // Not retained: false is the only safe reading of an unclear value (NFR-018).
+            Reject("emit:rawMessageIdentifiers", $"'{rawIdentifiers}' is not true or false");
         }
 
         BindThresholds(options, ref sawAnyKey);
         BindClasses(options, ref sawAnyKey);
 
-        foreach (var problem in ConfigurationClamps.ValidateInvariants(options))
-        {
-            _log.LogError("Configuration invariant violated, retaining previous value: {Problem}", problem);
-        }
+        RejectConflicts(options);
 
         if (sawAnyKey)
         {
@@ -93,6 +123,40 @@ public sealed class MonitorOptionsConfigurator : IConfigureOptions<MonitorOption
             // Nothing under asbmon:* was visible. Either App Configuration is unreachable
             // or the store is empty; both mean the values in force are not from config.
             _health.ReportFailure("No asbmon:* keys were present in configuration");
+        }
+    }
+
+    /// <summary>
+    /// Values that are each in range but invalid together. Which one is wrong is unknown,
+    /// so the whole group returns to what was last in force. That combination passed this
+    /// same check, or is the compiled defaults, so the result is always consistent.
+    /// </summary>
+    private void RejectConflicts(MonitorOptions options)
+    {
+        foreach (var violation in ConfigurationClamps.ValidateInvariants(options))
+        {
+            Reject(violation.Keys, violation.Reason);
+
+            switch (violation.Group)
+            {
+                case SettingGroup.Tick:
+                    Accept("tick:deadlineSeconds", _inForce.TickDeadlineSeconds, v => options.TickDeadlineSeconds = v);
+                    Accept("tick:perEntityTimeoutSeconds", _inForce.PerEntityTimeoutSeconds, v => options.PerEntityTimeoutSeconds = v);
+                    break;
+
+                case SettingGroup.Lease:
+                    Accept("lease:durationSeconds", _inForce.LeaseDurationSeconds, v => options.LeaseDurationSeconds = v);
+                    Accept("lease:renewSeconds", _inForce.LeaseRenewSeconds, v => options.LeaseRenewSeconds = v);
+                    break;
+
+                case SettingGroup.Scan:
+                    Accept("scan:maxPeekScanDepth", _inForce.MaxPeekScanDepth, v => options.MaxPeekScanDepth = v);
+                    Accept("scan:peekBatchSize", _inForce.PeekBatchSize, v => options.PeekBatchSize = v);
+                    break;
+
+                default:
+                    throw new InvalidOperationException($"No handling for setting group {violation.Group}.");
+            }
         }
     }
 
@@ -140,13 +204,28 @@ public sealed class MonitorOptionsConfigurator : IConfigureOptions<MonitorOption
             if (Enum.TryParse<CriticalityClass>(child.Value, ignoreCase: true, out var parsed))
             {
                 options.EntityClasses[child.Key] = parsed;
+                _current.Classes[child.Key] = parsed;
                 sawAnyKey = true;
             }
             else if (!string.IsNullOrWhiteSpace(child.Value))
             {
-                _log.LogError("Rejected criticality class '{Value}' for {Entity}", child.Value, child.Key);
+                Reject($"class:entity:{child.Key}", $"'{child.Value}' is not a criticality class");
+
+                if (_previous.Classes.TryGetValue(child.Key, out var retained))
+                {
+                    options.EntityClasses[child.Key] = retained;
+                    _current.Classes[child.Key] = retained;
+                    sawAnyKey = true;
+                }
             }
         }
+    }
+
+    /// <summary>Spec FR-033: logged here, and emitted as ConfigRejected (ALR-016) by the next tick.</summary>
+    private void Reject(string key, string? reason)
+    {
+        _log.LogError("Rejected {Key}: {Reason}", key, reason);
+        _rejections.Add($"{key} rejected: {reason}");
     }
 
     private bool TryReadPair(string key, out ThresholdPair pair) =>
@@ -156,20 +235,54 @@ public sealed class MonitorOptionsConfigurator : IConfigureOptions<MonitorOption
     {
         pair = default;
 
-        if (!int.TryParse(section["sev2"], NumberStyles.Integer, CultureInfo.InvariantCulture, out var sev2) ||
-            !int.TryParse(section["sev1"], NumberStyles.Integer, CultureInfo.InvariantCulture, out var sev1))
+        var rawSev2 = section["sev2"];
+        var rawSev1 = section["sev1"];
+        if (rawSev2 is null && rawSev1 is null)
         {
             return false;
+        }
+
+        if (!int.TryParse(rawSev2, NumberStyles.Integer, CultureInfo.InvariantCulture, out var sev2) ||
+            !int.TryParse(rawSev1, NumberStyles.Integer, CultureInfo.InvariantCulture, out var sev1))
+        {
+            Reject(key, $"sev2='{rawSev2}' and sev1='{rawSev1}' must both be integers");
+            return TryRetainPair(key, out pair);
         }
 
         if (!ConfigurationClamps.IsValidThresholdPair(sev2, sev1, out var reason))
         {
-            _log.LogError("Rejected {Key}: {Reason}", key, reason);
-            return false;
+            Reject(key, reason);
+            return TryRetainPair(key, out pair);
         }
 
         pair = new ThresholdPair(sev2, sev1);
+        _current.Pairs[key] = pair;
         return true;
+    }
+
+    private bool TryRetainPair(string key, out ThresholdPair pair)
+    {
+        if (!_previous.Pairs.TryGetValue(key, out pair))
+        {
+            return false;
+        }
+
+        _current.Pairs[key] = pair;
+        return true;
+    }
+
+    private void Accept(string key, int value, Action<int> apply)
+    {
+        _current.Integers[key] = value;
+        apply(value);
+    }
+
+    private void RetainInteger(string key, Action<int> apply)
+    {
+        if (_previous.Integers.TryGetValue(key, out var retained))
+        {
+            Accept(key, retained, apply);
+        }
     }
 
     private void Bind(string key, Action<int> apply, ref bool sawAnyKey)
@@ -184,17 +297,19 @@ public sealed class MonitorOptionsConfigurator : IConfigureOptions<MonitorOption
 
         if (!int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value))
         {
-            _log.LogError("Rejected {Key}: '{Raw}' is not an integer", key, raw);
+            Reject(key, $"'{raw}' is not an integer");
+            RetainInteger(key, apply);
             return;
         }
 
         if (!ConfigurationClamps.IsValidInteger(key, value, out var reason))
         {
-            _log.LogError("Rejected {Key}: {Reason}", key, reason);
+            Reject(key, reason);
+            RetainInteger(key, apply);
             return;
         }
 
-        apply(value);
+        Accept(key, value, apply);
     }
 
     private void BindUnclamped(string key, Action<int> apply, ref bool sawAnyKey)
@@ -209,11 +324,23 @@ public sealed class MonitorOptionsConfigurator : IConfigureOptions<MonitorOption
 
         if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) && value > 0)
         {
-            apply(value);
+            Accept(key, value, apply);
         }
         else
         {
-            _log.LogError("Rejected {Key}: '{Raw}' is not a positive integer", key, raw);
+            Reject(key, $"'{raw}' is not a positive integer");
+            RetainInteger(key, apply);
         }
+    }
+
+    /// <summary>
+    /// The values in force after one pass. Rebuilt on every pass, so a removed key is
+    /// forgotten rather than revived by a later invalid edit.
+    /// </summary>
+    private sealed class Accepted
+    {
+        public Dictionary<string, int> Integers { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, ThresholdPair> Pairs { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, CriticalityClass> Classes { get; } = new(StringComparer.OrdinalIgnoreCase);
     }
 }
